@@ -1,0 +1,204 @@
+name: Build NovaD2H Pro APK (Bulletproof Verified CI)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: novad2h-pro-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  JAVA_VERSION: '17'
+  GRADLE_VERSION: '8.9'
+  GRADLE_OPTS: '-Dorg.gradle.daemon=false -Dorg.gradle.jvmargs=-Xmx3072m -Dfile.encoding=UTF-8'
+
+jobs:
+  build-novad2h-apk:
+    name: Build, Test & Verify NovaD2H Pro APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: 1. Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: 2. Inspect Workspace & Auto-Extract Project ZIP
+        id: prep
+        shell: bash
+        run: |
+          set -e
+          echo "=== Step 2: Scanning repository contents ==="
+          ls -la
+
+          # Always extract uploaded ZIP if present so fresh uploads override stale files
+          ZIP_FILE=$(find . -maxdepth 2 -type f -name "*.zip" | sort | tail -n 1 || true)
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Found ZIP archive: $ZIP_FILE"
+            mkdir -p _extracted_project
+            unzip -oq "$ZIP_FILE" -d _extracted_project
+            echo "Extracted ZIP into _extracted_project/"
+          fi
+
+          # Locate settings.gradle.kts (prefer freshly extracted folder first)
+          SETTINGS_PATH=""
+          if [ -d "_extracted_project" ]; then
+            SETTINGS_PATH=$(find _extracted_project -maxdepth 3 -type f -name "settings.gradle.kts" | head -n 1 || true)
+          fi
+          if [ -z "$SETTINGS_PATH" ]; then
+            SETTINGS_PATH=$(find . -maxdepth 3 -type f -name "settings.gradle.kts" | head -n 1 || true)
+          fi
+
+          if [ -z "$SETTINGS_PATH" ]; then
+            echo "::error::settings.gradle.kts not found! Upload NovaD2HPro.zip or extracted project files."
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$SETTINGS_PATH")
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "Resolved Android project root: $PROJECT_DIR"
+          ls -la "$PROJECT_DIR"
+
+      - name: 3. Pre-Flight Project Integrity & Asset Audit
+        working-directory: ${{ steps.prep.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -e
+          echo "=== Step 3: Auditing XML, Kotlin, Gradle & HD 3D Assets ==="
+          python3 - << 'PYEOF'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          root = Path(".")
+          xml_count = 0
+          for xf in sorted(root.rglob("*.xml")):
+              if "build/" in str(xf):
+                  continue
+              ET.parse(xf)
+              xml_count += 1
+
+          kt_count = 0
+          for kf in sorted(root.rglob("*.kt")):
+              lines = kf.read_text(encoding="utf-8").splitlines()
+              in_triple = False
+              for lno, line in enumerate(lines, 1):
+                  i, in_str = 0, False
+                  while i < len(line):
+                      if line[i:i+3] == '"""':
+                          in_triple = not in_triple
+                          i += 3
+                          continue
+                      if not in_triple:
+                          if line[i:i+2] == "//" and not in_str:
+                              break
+                          if line[i] == "\\" and in_str:
+                              i += 2
+                              continue
+                          if line[i] == '"':
+                              in_str = not in_str
+                      i += 1
+                  if in_str and not in_triple:
+                      raise SystemExit(f"Syntax Error: Unterminated string in {kf}:{lno}")
+              kt_count += 1
+
+          png_dir = root / "app/src/main/res/drawable-nodpi"
+          png_count = len(list(png_dir.glob("*.png"))) if png_dir.exists() else 0
+          print(f"Pre-flight PASSED: {xml_count} XML files, {kt_count} Kotlin files, {png_count} HD 3D PNG assets.")
+          PYEOF
+
+      - name: 4. Set up JDK 17 (Eclipse Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: 5. Configure Android SDK Licenses (Zero-Fail Safe Setup)
+        shell: bash
+        run: |
+          set -e
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "Android SDK directory: $SDK_DIR"
+          if [ -d "$SDK_DIR" ]; then
+            mkdir -p "$SDK_DIR/licenses"
+            printf '\n24333f8a63b6825ea9c5514f83c2829b004d1fee\nd56f5187479451eabf01fb78af6dfcb131a6481e\n' > "$SDK_DIR/licenses/android-sdk-license"
+            printf '\n84831b9409646a918e30573bab4c9c91346d8abd\n' > "$SDK_DIR/licenses/android-sdk-preview-license"
+            echo "Android SDK licenses configured cleanly."
+          else
+            echo "Warning: Standard SDK path not found; Gradle will resolve SDK automatically."
+          fi
+
+      - name: 6. Set up Gradle 8.9 with Build Cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      - name: 7. Verify Gradle Configuration
+        working-directory: ${{ steps.prep.outputs.project_dir }}
+        run: gradle --version
+
+      - name: 8. Run Kotlin & Unit Tests (testDebugUnitTest)
+        working-directory: ${{ steps.prep.outputs.project_dir }}
+        run: gradle testDebugUnitTest --no-daemon --stacktrace
+
+      - name: 9. Build Debug APK (assembleDebug)
+        working-directory: ${{ steps.prep.outputs.project_dir }}
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: 10. Build Release APK (assembleRelease)
+        working-directory: ${{ steps.prep.outputs.project_dir }}
+        run: gradle assembleRelease --no-daemon --stacktrace
+
+      - name: 11. Collect, Verify & Checksum Built APKs
+        working-directory: ${{ steps.prep.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -e
+          echo "=== Step 11: Verifying Debug & Release APKs ==="
+          mkdir -p built_apks
+
+          DEBUG_APK=$(find app/build/outputs/apk/debug -type f -name "*.apk" | head -n 1 || true)
+          RELEASE_APK=$(find app/build/outputs/apk/release -type f -name "*.apk" | head -n 1 || true)
+
+          if [ -z "$DEBUG_APK" ]; then
+            echo "::error::Debug APK was not generated!"
+            exit 1
+          fi
+          if [ -z "$RELEASE_APK" ]; then
+            echo "::error::Release APK was not generated!"
+            exit 1
+          fi
+
+          cp "$DEBUG_APK" built_apks/NovaD2H-Pro-Debug.apk
+          cp "$RELEASE_APK" built_apks/NovaD2H-Pro-Release.apk
+
+          echo "## NovaD2H Pro Build Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "| APK File | Size | SHA-256 |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| --- | --- | --- |" >> "$GITHUB_STEP_SUMMARY"
+
+          for apk in built_apks/*.apk; do
+            echo "Validating ZIP integrity of $apk..."
+            unzip -tq "$apk"
+            unzip -l "$apk" > /tmp/apk_entries.txt
+            grep -q "AndroidManifest.xml" /tmp/apk_entries.txt
+            grep -q "classes.dex" /tmp/apk_entries.txt
+            SIZE_H=$(du -h "$apk" | cut -f1)
+            SHA=$(sha256sum "$apk" | awk '{print $1}')
+            echo "VERIFIED OK: $(basename "$apk") ($SIZE_H)"
+            echo "| $(basename "$apk") | $SIZE_H | \`$SHA\` |" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+          ls -lh built_apks/
+
+      - name: 12. Upload Verified NovaD2H Pro APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: NovaD2H-Pro-APKs
+          path: ${{ steps.prep.outputs.project_dir }}/built_apks/*.apk
+          if-no-files-found: error
+          retention-days: 30
